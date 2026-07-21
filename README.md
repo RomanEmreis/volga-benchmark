@@ -42,6 +42,9 @@ powershell -File ./bench.ps1 -NoBuild
 
 # Start the measured run immediately after the readiness check
 powershell -File ./bench.ps1 -NoBuild -SkipWarmup -Threads 10 -Connections 512
+
+# Disable wrk latency distribution collection
+powershell -File ./bench.ps1 -NoBuild -NoLatency -Threads 10 -Connections 512
 ```
 
 The readiness check sends one HTTP request. `-SkipWarmup` omits the separate
@@ -60,6 +63,12 @@ Use already-built Docker images and skip warmup:
 
 ```bash
 bash ./bench.sh --no-build --skip-warmup --threads 10 --connections 512
+```
+
+Disable latency distribution collection for both warmup and measurement:
+
+```bash
+bash ./bench.sh --no-build --no-latency --threads 10 --connections 512
 ```
 
 Use Podman instead:

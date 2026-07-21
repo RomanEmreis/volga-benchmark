@@ -8,6 +8,7 @@ THREADS=0
 DURATION="30s"
 WARMUP_DURATION="10s"
 SKIP_WARMUP=false
+NO_LATENCY=false
 SERVER_CPU_PERCENT=60
 SERVER_CPUS=""
 WRK_CPUS=""
@@ -29,6 +30,7 @@ Options:
   --duration 30s              Measured run duration (default: 30s)
   --warmup-duration 10s       Warmup duration (default: 10s)
   --skip-warmup               Start measurement after the readiness request
+  --no-latency                Disable wrk latency distribution collection
   --server-cpu-percent N      Physical-core share for Volga, 20-80 (default: 60)
   --server-cpus LIST          Explicit Volga CPU set, for example 0-7
   --wrk-cpus LIST             Explicit wrk CPU set, for example 8-11
@@ -68,6 +70,8 @@ while [ "$#" -gt 0 ]; do
             require_value "$1" "${2-}"; WARMUP_DURATION="$2"; shift 2 ;;
         --skip-warmup)
             SKIP_WARMUP=true; shift ;;
+        --no-latency)
+            NO_LATENCY=true; shift ;;
         --server-cpu-percent)
             require_value "$1" "${2-}"; SERVER_CPU_PERCENT="$2"; shift 2 ;;
         --server-cpus)
@@ -330,6 +334,14 @@ fi
 [ "$CONNECTIONS" -ge "$THREADS" ] || \
     die "Connections ($CONNECTIONS) must be greater than or equal to wrk threads ($THREADS)."
 
+latency_args=()
+LATENCY_ENABLED=true
+if [ "$NO_LATENCY" = true ]; then
+    LATENCY_ENABLED=false
+else
+    latency_args+=(--latency)
+fi
+
 printf '%s CPUs:    %s\n' "$ENGINE" "$ENGINE_CPU_COUNT"
 printf 'Volga CPUs:    %s\n' "$SERVER_CPUS"
 printf 'wrk CPUs:      %s (%s threads)\n' "$WRK_CPUS" "$THREADS"
@@ -359,7 +371,7 @@ else
         --ulimit nofile=1048576:1048576 \
         --pids-limit -1 \
         "$WRK_IMAGE" -t "$THREADS" -c "$CONNECTIONS" \
-        -d "$WARMUP_DURATION" --timeout 2s --latency "$url"
+        -d "$WARMUP_DURATION" --timeout 2s "${latency_args[@]}" "$url"
 fi
 
 mkdir -p "$RUN_DIRECTORY"
@@ -381,6 +393,7 @@ engine_version=$("$ENGINE" --version)
     printf '  "wrkCpus": "%s",\n' "$WRK_CPUS"
     printf '  "wrkThreads": %s,\n' "$THREADS"
     printf '  "connections": %s,\n' "$CONNECTIONS"
+    printf '  "latencyEnabled": %s,\n' "$LATENCY_ENABLED"
     printf '  "warmupSkipped": %s,\n' "$SKIP_WARMUP"
     if [ "$SKIP_WARMUP" = true ]; then
         printf '  "warmupDuration": null,\n'
@@ -400,6 +413,6 @@ printf 'Running benchmark for %s...\n' "$DURATION"
     --ulimit nofile=1048576:1048576 \
     --pids-limit -1 \
     "$WRK_IMAGE" -t "$THREADS" -c "$CONNECTIONS" \
-    -d "$DURATION" --timeout 2s --latency "$url" 2>&1 | tee "$report_path"
+    -d "$DURATION" --timeout 2s "${latency_args[@]}" "$url" 2>&1 | tee "$report_path"
 
 printf 'Results: %s\n' "$RUN_DIRECTORY"

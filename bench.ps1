@@ -18,6 +18,8 @@ param(
 
     [switch]$SkipWarmup,
 
+    [switch]$NoLatency,
+
     [ValidateRange(20, 80)]
     [int]$ServerCpuPercent = 60,
 
@@ -292,6 +294,11 @@ try {
         throw "Connections ($Connections) must be greater than or equal to wrk threads ($Threads)."
     }
 
+    $latencyArgs = @()
+    if (-not $NoLatency) {
+        $latencyArgs += '--latency'
+    }
+
     Write-Host "$Engine CPUs:    $vmCpuCount"
     Write-Host "Volga CPUs:    $ServerCpus"
     Write-Host "wrk CPUs:      $WrkCpus ($Threads threads)"
@@ -319,14 +326,17 @@ try {
     }
     else {
         Write-Host "Warming up for $WarmupDuration..."
-        Invoke-ContainerEngine -EngineArgs @(
+        $warmupArgs = @(
             'run', '--rm', '--network', $NetworkName,
             '--cpuset-cpus', $WrkCpus,
             '--ulimit', 'nofile=1048576:1048576',
             '--pids-limit', '-1',
             $WrkImage, '-t', "$Threads", '-c', "$Connections",
-            '-d', $WarmupDuration, '--timeout', '2s', '--latency', $url
+            '-d', $WarmupDuration, '--timeout', '2s'
         )
+        $warmupArgs += $latencyArgs
+        $warmupArgs += $url
+        Invoke-ContainerEngine -EngineArgs $warmupArgs
     }
 
     New-Item -ItemType Directory -Force -Path $RunDirectory | Out-Null
@@ -344,6 +354,7 @@ try {
         wrkCpus = $WrkCpus
         wrkThreads = $Threads
         connections = $Connections
+        latencyEnabled = -not [bool]$NoLatency
         warmupSkipped = [bool]$SkipWarmup
         warmupDuration = $(if ($SkipWarmup) { $null } else { $WarmupDuration })
         duration = $Duration
@@ -354,12 +365,17 @@ try {
     $metadata | ConvertTo-Json | Set-Content -Encoding utf8 $metadataPath
 
     Write-Host "Running benchmark for $Duration..."
-    & $Engine run --rm --network $NetworkName `
-        --cpuset-cpus $WrkCpus `
-        --ulimit nofile=1048576:1048576 `
-        --pids-limit -1 `
-        $WrkImage -t $Threads -c $Connections -d $Duration --timeout 2s --latency $url `
-        2>&1 | Tee-Object -FilePath $reportPath
+    $benchmarkArgs = @(
+        'run', '--rm', '--network', $NetworkName,
+        '--cpuset-cpus', $WrkCpus,
+        '--ulimit', 'nofile=1048576:1048576',
+        '--pids-limit', '-1',
+        $WrkImage, '-t', "$Threads", '-c', "$Connections",
+        '-d', $Duration, '--timeout', '2s'
+    )
+    $benchmarkArgs += $latencyArgs
+    $benchmarkArgs += $url
+    & $Engine @benchmarkArgs 2>&1 | Tee-Object -FilePath $reportPath
     if ($LASTEXITCODE -ne 0) {
         throw "wrk failed with exit code $LASTEXITCODE."
     }
