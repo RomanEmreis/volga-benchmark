@@ -1,0 +1,363 @@
+[CmdletBinding()]
+param(
+    [ValidateRange(1, 4096)]
+    [int]$Connections = 256,
+
+    [ValidateRange(0, 256)]
+    [int]$Threads = 0,
+
+    [ValidatePattern('^\d+[smh]$')]
+    [string]$Duration = '30s',
+
+    [ValidatePattern('^\d+[smh]$')]
+    [string]$WarmupDuration = '10s',
+
+    [ValidateRange(20, 80)]
+    [int]$ServerCpuPercent = 60,
+
+    [string]$ServerCpus,
+    [string]$WrkCpus,
+    [string]$Path = '/plaintext',
+    [string]$MachineName = 'podman-machine-default',
+
+    [switch]$TuneMachine,
+
+    [ValidateRange(0, 1048576)]
+    [int]$MachineMemoryMB = 0,
+
+    [switch]$NoBuild,
+    [switch]$KeepContainers
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$ProjectRoot = $PSScriptRoot
+$ServiceImage = 'localhost/volga-bench:latest'
+$WrkImage = 'localhost/volga-wrk:latest'
+$RunId = "volga-bench-$PID"
+$NetworkName = $RunId
+$ServiceName = "$RunId-server"
+$ResultsRoot = Join-Path $ProjectRoot 'bench-results'
+$RunTimestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$RunDirectory = Join-Path $ResultsRoot $RunTimestamp
+$NetworkCreated = $false
+$ServiceCreated = $false
+
+function Invoke-Podman {
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$PodmanArgs,
+        [switch]$Capture
+    )
+
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        # Windows PowerShell turns native stderr into ErrorRecord objects.
+        $ErrorActionPreference = 'Continue'
+        if ($Capture) {
+            $output = @(& podman @PodmanArgs 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        else {
+            & podman @PodmanArgs
+            $exitCode = $LASTEXITCODE
+        }
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+
+    if ($exitCode -ne 0) {
+        if ($Capture) {
+            throw "podman $($PodmanArgs -join ' ') failed:`n$($output -join "`n")"
+        }
+        throw "podman $($PodmanArgs -join ' ') failed with exit code $exitCode"
+    }
+    if ($Capture) {
+        return ($output -join "`n")
+    }
+}
+
+function Expand-CpuSet {
+    param([Parameter(Mandatory)][string]$CpuSet)
+
+    $result = [System.Collections.Generic.List[int]]::new()
+    foreach ($part in $CpuSet.Split(',')) {
+        $token = $part.Trim()
+        if ($token -match '^(\d+)$') {
+            $result.Add([int]$Matches[1])
+        }
+        elseif ($token -match '^(\d+)-(\d+)$') {
+            $first = [int]$Matches[1]
+            $last = [int]$Matches[2]
+            if ($last -lt $first) {
+                throw "Invalid CPU range '$token'."
+            }
+            foreach ($cpu in $first..$last) {
+                $result.Add($cpu)
+            }
+        }
+        else {
+            throw "Invalid CPU set '$CpuSet'. Expected a list such as '0-3,8,9'."
+        }
+    }
+
+    return @($result | Sort-Object -Unique)
+}
+
+function Get-AutomaticCpuSets {
+    param([Parameter(Mandatory)][int]$VmCpuCount)
+
+    $topologyOutput = $null
+    try {
+        $topologyOutput = Invoke-Podman -Capture -PodmanArgs @(
+            'machine', 'ssh', $MachineName, 'lscpu', '-p=CPU,CORE,SOCKET'
+        )
+    }
+    catch {
+        Write-Warning 'Could not read CPU topology; falling back to a logical CPU split.'
+    }
+
+    $cpuGroups = @()
+    if ($topologyOutput) {
+        $topology = foreach ($line in ($topologyOutput -split "`r?`n")) {
+            if ($line -match '^\s*(\d+),(\d+),(\d+)\s*$') {
+                [pscustomobject]@{
+                    Cpu = [int]$Matches[1]
+                    CoreKey = "$($Matches[3]):$($Matches[2])"
+                }
+            }
+        }
+
+        $cpuGroups = @(
+            $topology |
+                Group-Object CoreKey |
+                ForEach-Object { ,@($_.Group.Cpu | Sort-Object) } |
+                Sort-Object { $_[0] }
+        )
+    }
+
+    if ($cpuGroups.Count -lt 2) {
+        $cpuGroups = foreach ($cpu in 0..($VmCpuCount - 1)) {
+            ,@($cpu)
+        }
+    }
+
+    if ($cpuGroups.Count -lt 2) {
+        throw 'At least two CPUs are required to isolate the server and wrk.'
+    }
+
+    $serverGroupCount = [Math]::Floor($cpuGroups.Count * $ServerCpuPercent / 100)
+    $serverGroupCount = [Math]::Max(1, [Math]::Min($cpuGroups.Count - 1, $serverGroupCount))
+
+    $server = @($cpuGroups[0..($serverGroupCount - 1)] | ForEach-Object { $_ })
+    $load = @($cpuGroups[$serverGroupCount..($cpuGroups.Count - 1)] | ForEach-Object { $_ })
+
+    return [pscustomobject]@{
+        Server = (($server | Sort-Object) -join ',')
+        Wrk = (($load | Sort-Object) -join ',')
+        TopologyAware = [bool]$topologyOutput
+    }
+}
+
+function Wait-ForService {
+    param([Parameter(Mandatory)][string]$Url)
+
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'SilentlyContinue'
+            $null = & podman run --rm --network $NetworkName $WrkImage `
+                -t1 -c1 -d1s --timeout 2s $Url 2>&1
+            $probeExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+        if ($probeExitCode -eq 0) {
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    Write-Host 'Server logs:'
+    & podman logs $ServiceName
+    throw 'Volga did not become ready within 30 seconds.'
+}
+
+if (-not (Get-Command podman -ErrorAction SilentlyContinue)) {
+    throw 'podman is not available on PATH.'
+}
+
+if ([string]::IsNullOrWhiteSpace($Path)) {
+    throw 'Path cannot be empty.'
+}
+if (-not $Path.StartsWith('/')) {
+    $Path = "/$Path"
+}
+if ([bool]$ServerCpus -xor [bool]$WrkCpus) {
+    throw 'Specify both -ServerCpus and -WrkCpus, or omit both for automatic allocation.'
+}
+
+try {
+    if ($TuneMachine) {
+        $hostCpuCount = [Environment]::ProcessorCount
+        Write-Host "Restarting '$MachineName' with $hostCpuCount host logical CPUs..."
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'SilentlyContinue'
+            $null = & podman machine stop $MachineName 2>&1
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+
+        $setArgs = @('machine', 'set', '--cpus', "$hostCpuCount")
+        if ($MachineMemoryMB -gt 0) {
+            $setArgs += @('--memory', "$MachineMemoryMB")
+        }
+        $setArgs += $MachineName
+        Invoke-Podman -PodmanArgs $setArgs
+        Invoke-Podman -PodmanArgs @('machine', 'start', $MachineName)
+    }
+
+    $infoJson = Invoke-Podman -Capture -PodmanArgs @('info', '--format', 'json')
+    $podmanInfo = $infoJson | ConvertFrom-Json
+    $vmCpuCount = [int]$podmanInfo.host.cpus
+    if ($vmCpuCount -lt 2) {
+        throw "Podman VM exposes only $vmCpuCount CPU. At least two are required."
+    }
+
+    $topologyAware = $false
+    if ($ServerCpus -and $WrkCpus) {
+        $serverCpuList = @(Expand-CpuSet $ServerCpus)
+        $wrkCpuList = @(Expand-CpuSet $WrkCpus)
+    }
+    else {
+        $allocation = Get-AutomaticCpuSets -VmCpuCount $vmCpuCount
+        $ServerCpus = $allocation.Server
+        $WrkCpus = $allocation.Wrk
+        $topologyAware = $allocation.TopologyAware
+        $serverCpuList = @(Expand-CpuSet $ServerCpus)
+        $wrkCpuList = @(Expand-CpuSet $WrkCpus)
+    }
+
+    $overlap = @($serverCpuList | Where-Object { $_ -in $wrkCpuList })
+    if ($overlap.Count -gt 0) {
+        throw "Server and wrk CPU sets overlap: $($overlap -join ',')."
+    }
+    $invalidCpu = @($serverCpuList + $wrkCpuList | Where-Object { $_ -ge $vmCpuCount })
+    if ($invalidCpu.Count -gt 0) {
+        throw "CPU set references unavailable CPUs. Podman VM has CPUs 0-$($vmCpuCount - 1)."
+    }
+
+    if ($Threads -eq 0) {
+        $Threads = $wrkCpuList.Count
+    }
+    if ($Connections -lt $Threads) {
+        throw "Connections ($Connections) must be greater than or equal to wrk threads ($Threads)."
+    }
+
+    Write-Host "Podman VM CPUs: $vmCpuCount"
+    Write-Host "Volga CPUs:    $ServerCpus"
+    Write-Host "wrk CPUs:      $WrkCpus ($Threads threads)"
+
+    if (-not $NoBuild) {
+        Write-Host 'Building Volga image...'
+        Invoke-Podman -PodmanArgs @(
+            'build', '--tag', $ServiceImage, '--file',
+            (Join-Path $ProjectRoot 'Dockerfile'), $ProjectRoot
+        )
+
+        Write-Host 'Building wrk image...'
+        Invoke-Podman -PodmanArgs @(
+            'build', '--tag', $WrkImage, '--file',
+            (Join-Path $ProjectRoot 'bench\wrk.Dockerfile'), $ProjectRoot
+        )
+    }
+
+    Invoke-Podman -PodmanArgs @('network', 'create', $NetworkName)
+    $NetworkCreated = $true
+
+    $serviceId = Invoke-Podman -Capture -PodmanArgs @(
+        'run', '--detach', '--name', $ServiceName,
+        '--network', $NetworkName, '--network-alias', 'volga',
+        '--cpuset-cpus', $ServerCpus,
+        '--ulimit', 'nofile=1048576:1048576',
+        '--pids-limit', '-1',
+        $ServiceImage
+    )
+    $ServiceCreated = $true
+    Write-Host "Volga container: $serviceId"
+
+    $url = "http://volga:7878$Path"
+    Write-Host 'Waiting for Volga...'
+    Wait-ForService -Url $url
+
+    Write-Host "Warming up for $WarmupDuration..."
+    Invoke-Podman -PodmanArgs @(
+        'run', '--rm', '--network', $NetworkName,
+        '--cpuset-cpus', $WrkCpus,
+        '--ulimit', 'nofile=1048576:1048576',
+        '--pids-limit', '-1',
+        $WrkImage, '-t', "$Threads", '-c', "$Connections",
+        '-d', $WarmupDuration, '--timeout', '2s', $url
+    )
+
+    New-Item -ItemType Directory -Force -Path $RunDirectory | Out-Null
+    $reportPath = Join-Path $RunDirectory 'wrk.txt'
+    $metadataPath = Join-Path $RunDirectory 'metadata.json'
+
+    $metadata = [ordered]@{
+        timestamp = (Get-Date).ToString('o')
+        podmanVersion = (& podman --version)
+        hostLogicalCpus = [Environment]::ProcessorCount
+        vmLogicalCpus = $vmCpuCount
+        topologyAwareAllocation = $topologyAware
+        serverCpus = $ServerCpus
+        wrkCpus = $WrkCpus
+        wrkThreads = $Threads
+        connections = $Connections
+        warmupDuration = $WarmupDuration
+        duration = $Duration
+        url = $url
+        serviceImage = $ServiceImage
+        wrkImage = $WrkImage
+    }
+    $metadata | ConvertTo-Json | Set-Content -Encoding utf8 $metadataPath
+
+    Write-Host "Running benchmark for $Duration..."
+    & podman run --rm --network $NetworkName `
+        --cpuset-cpus $WrkCpus `
+        --ulimit nofile=1048576:1048576 `
+        --pids-limit -1 `
+        $WrkImage -t $Threads -c $Connections -d $Duration --timeout 2s --latency $url `
+        2>&1 | Tee-Object -FilePath $reportPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "wrk failed with exit code $LASTEXITCODE."
+    }
+
+    Write-Host "Results: $RunDirectory"
+}
+finally {
+    if (-not $KeepContainers) {
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'SilentlyContinue'
+            if ($ServiceCreated) {
+                $null = & podman rm --force $ServiceName 2>&1
+            }
+            if ($NetworkCreated) {
+                $null = & podman network rm $NetworkName 2>&1
+            }
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+    }
+    else {
+        Write-Host "Kept container '$ServiceName' and network '$NetworkName'."
+    }
+}

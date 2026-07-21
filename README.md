@@ -1,0 +1,55 @@
+# Volga benchmark
+
+The benchmark runs Volga and `wrk` in separate Linux containers on a private
+Podman network. The containers receive non-overlapping CPU sets. When the VM
+exposes CPU topology, all SMT siblings of a physical core stay in the same set.
+The Volga runtime image uses a standard release build in a shell-free
+distroless glibc image; the `wrk` image is based on Alpine. musl is intentionally
+avoided because its allocator materially changes this multi-threaded
+benchmark's throughput.
+
+## Run on Windows
+
+Start the Podman machine, then run from PowerShell 5.1 or later:
+
+```powershell
+powershell -File ./bench.ps1
+```
+
+Defaults: 256 connections, 30 seconds of measurement after a 10 second warmup,
+and a 60/40 physical-core split between Volga and `wrk`. Raw `wrk` output and run
+metadata are written to `bench-results/<timestamp>/`.
+
+Useful overrides:
+
+```powershell
+# Longer run with more connections
+powershell -File ./bench.ps1 -Connections 512 -Duration 60s -WarmupDuration 15s
+
+# Explicit affinity (both sets are required and must not overlap)
+powershell -File ./bench.ps1 -ServerCpus 0-7 -WrkCpus 8-11 -Threads 4
+
+# Reuse already-built images
+powershell -File ./bench.ps1 -NoBuild
+```
+
+To let the Podman VM see every logical CPU available to Windows, opt in to a
+machine restart:
+
+```powershell
+powershell -File ./bench.ps1 -TuneMachine
+```
+
+`-TuneMachine` changes the named Podman machine globally and restarts it. Add
+`-MachineMemoryMB 8192` only when the current VM memory is insufficient; this
+minimal benchmark is CPU-bound and does not benefit from excessive memory.
+
+The service port is deliberately not published to Windows. Traffic remains on
+the Podman bridge, avoiding host port forwarding. CPU pinning prevents the two
+containers from being scheduled on the same logical CPUs, but Windows, the VM,
+and kernel/network work still contribute some noise. Close other CPU-heavy work
+and compare several runs rather than relying on one sample.
+
+Neither container has a CPU quota or memory limit. The script also removes the
+container PID limit and raises `nofile`; `-TuneMachine` controls the separate VM
+CPU ceiling when needed.
