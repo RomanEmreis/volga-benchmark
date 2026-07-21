@@ -1,5 +1,9 @@
 [CmdletBinding()]
 param(
+    [Alias('Runtime')]
+    [ValidateSet('docker', 'podman')]
+    [string]$Engine = 'docker',
+
     [ValidateRange(1, 4096)]
     [int]$Connections = 256,
 
@@ -46,10 +50,10 @@ $RunDirectory = Join-Path $ResultsRoot $RunTimestamp
 $NetworkCreated = $false
 $ServiceCreated = $false
 
-function Invoke-Podman {
+function Invoke-ContainerEngine {
     param(
         [Parameter(Mandatory)]
-        [string[]]$PodmanArgs,
+        [string[]]$EngineArgs,
         [switch]$Capture
     )
 
@@ -58,11 +62,11 @@ function Invoke-Podman {
         # Windows PowerShell turns native stderr into ErrorRecord objects.
         $ErrorActionPreference = 'Continue'
         if ($Capture) {
-            $output = @(& podman @PodmanArgs 2>&1)
+            $output = @(& $Engine @EngineArgs 2>&1)
             $exitCode = $LASTEXITCODE
         }
         else {
-            & podman @PodmanArgs
+            & $Engine @EngineArgs
             $exitCode = $LASTEXITCODE
         }
     }
@@ -72,9 +76,9 @@ function Invoke-Podman {
 
     if ($exitCode -ne 0) {
         if ($Capture) {
-            throw "podman $($PodmanArgs -join ' ') failed:`n$($output -join "`n")"
+            throw "$Engine $($EngineArgs -join ' ') failed:`n$($output -join "`n")"
         }
-        throw "podman $($PodmanArgs -join ' ') failed with exit code $exitCode"
+        throw "$Engine $($EngineArgs -join ' ') failed with exit code $exitCode"
     }
     if ($Capture) {
         return ($output -join "`n")
@@ -113,8 +117,9 @@ function Get-AutomaticCpuSets {
 
     $topologyOutput = $null
     try {
-        $topologyOutput = Invoke-Podman -Capture -PodmanArgs @(
-            'machine', 'ssh', $MachineName, 'lscpu', '-p=CPU,CORE,SOCKET'
+        $topologyOutput = Invoke-ContainerEngine -Capture -EngineArgs @(
+            'run', '--rm', '--entrypoint', 'lscpu', $WrkImage,
+            '-p=CPU,CORE,SOCKET'
         )
     }
     catch {
@@ -171,7 +176,7 @@ function Wait-ForService {
         $previousErrorAction = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'SilentlyContinue'
-            $null = & podman run --rm --network $NetworkName `
+            $null = & $Engine run --rm --network $NetworkName `
                 --entrypoint /bin/busybox $WrkImage `
                 wget -q -T 1 -O /dev/null $Url 2>&1
             $probeExitCode = $LASTEXITCODE
@@ -186,12 +191,12 @@ function Wait-ForService {
     }
 
     Write-Host 'Server logs:'
-    & podman logs $ServiceName
+    & $Engine logs $ServiceName
     throw 'Volga did not become ready within 30 seconds.'
 }
 
-if (-not (Get-Command podman -ErrorAction SilentlyContinue)) {
-    throw 'podman is not available on PATH.'
+if (-not (Get-Command $Engine -ErrorAction SilentlyContinue)) {
+    throw "$Engine is not available on PATH. Install/start it or use -Engine podman."
 }
 
 if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -205,13 +210,17 @@ if ([bool]$ServerCpus -xor [bool]$WrkCpus) {
 }
 
 try {
+    if ($TuneMachine -and $Engine -ne 'podman') {
+        throw '-TuneMachine is available only with -Engine podman. Configure Docker Desktop resources in its settings.'
+    }
+
     if ($TuneMachine) {
         $hostCpuCount = [Environment]::ProcessorCount
         Write-Host "Restarting '$MachineName' with $hostCpuCount host logical CPUs..."
         $previousErrorAction = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'SilentlyContinue'
-            $null = & podman machine stop $MachineName 2>&1
+            $null = & $Engine machine stop $MachineName 2>&1
         }
         finally {
             $ErrorActionPreference = $previousErrorAction
@@ -222,15 +231,35 @@ try {
             $setArgs += @('--memory', "$MachineMemoryMB")
         }
         $setArgs += $MachineName
-        Invoke-Podman -PodmanArgs $setArgs
-        Invoke-Podman -PodmanArgs @('machine', 'start', $MachineName)
+        Invoke-ContainerEngine -EngineArgs $setArgs
+        Invoke-ContainerEngine -EngineArgs @('machine', 'start', $MachineName)
     }
 
-    $infoJson = Invoke-Podman -Capture -PodmanArgs @('info', '--format', 'json')
-    $podmanInfo = $infoJson | ConvertFrom-Json
-    $vmCpuCount = [int]$podmanInfo.host.cpus
+    if ($Engine -eq 'podman') {
+        $infoJson = Invoke-ContainerEngine -Capture -EngineArgs @('info', '--format', 'json')
+        $engineInfo = $infoJson | ConvertFrom-Json
+        $vmCpuCount = [int]$engineInfo.host.cpus
+    }
+    else {
+        $cpuOutput = Invoke-ContainerEngine -Capture -EngineArgs @('info', '--format', '{{.NCPU}}')
+        $vmCpuCount = [int]$cpuOutput.Trim()
+    }
     if ($vmCpuCount -lt 2) {
-        throw "Podman VM exposes only $vmCpuCount CPU. At least two are required."
+        throw "$Engine exposes only $vmCpuCount CPU. At least two are required."
+    }
+
+    if (-not $NoBuild) {
+        Write-Host 'Building Volga image...'
+        Invoke-ContainerEngine -EngineArgs @(
+            'build', '--tag', $ServiceImage, '--file',
+            (Join-Path $ProjectRoot 'Dockerfile'), $ProjectRoot
+        )
+
+        Write-Host 'Building wrk image...'
+        Invoke-ContainerEngine -EngineArgs @(
+            'build', '--tag', $WrkImage, '--file',
+            (Join-Path $ProjectRoot 'bench\wrk.Dockerfile'), $ProjectRoot
+        )
     }
 
     $topologyAware = $false
@@ -253,7 +282,7 @@ try {
     }
     $invalidCpu = @($serverCpuList + $wrkCpuList | Where-Object { $_ -ge $vmCpuCount })
     if ($invalidCpu.Count -gt 0) {
-        throw "CPU set references unavailable CPUs. Podman VM has CPUs 0-$($vmCpuCount - 1)."
+        throw "CPU set references unavailable CPUs. $Engine has CPUs 0-$($vmCpuCount - 1)."
     }
 
     if ($Threads -eq 0) {
@@ -263,28 +292,14 @@ try {
         throw "Connections ($Connections) must be greater than or equal to wrk threads ($Threads)."
     }
 
-    Write-Host "Podman VM CPUs: $vmCpuCount"
+    Write-Host "$Engine CPUs:    $vmCpuCount"
     Write-Host "Volga CPUs:    $ServerCpus"
     Write-Host "wrk CPUs:      $WrkCpus ($Threads threads)"
 
-    if (-not $NoBuild) {
-        Write-Host 'Building Volga image...'
-        Invoke-Podman -PodmanArgs @(
-            'build', '--tag', $ServiceImage, '--file',
-            (Join-Path $ProjectRoot 'Dockerfile'), $ProjectRoot
-        )
-
-        Write-Host 'Building wrk image...'
-        Invoke-Podman -PodmanArgs @(
-            'build', '--tag', $WrkImage, '--file',
-            (Join-Path $ProjectRoot 'bench\wrk.Dockerfile'), $ProjectRoot
-        )
-    }
-
-    Invoke-Podman -PodmanArgs @('network', 'create', $NetworkName)
+    Invoke-ContainerEngine -EngineArgs @('network', 'create', $NetworkName)
     $NetworkCreated = $true
 
-    $serviceId = Invoke-Podman -Capture -PodmanArgs @(
+    $serviceId = Invoke-ContainerEngine -Capture -EngineArgs @(
         'run', '--detach', '--name', $ServiceName,
         '--network', $NetworkName, '--network-alias', 'volga',
         '--cpuset-cpus', $ServerCpus,
@@ -304,7 +319,7 @@ try {
     }
     else {
         Write-Host "Warming up for $WarmupDuration..."
-        Invoke-Podman -PodmanArgs @(
+        Invoke-ContainerEngine -EngineArgs @(
             'run', '--rm', '--network', $NetworkName,
             '--cpuset-cpus', $WrkCpus,
             '--ulimit', 'nofile=1048576:1048576',
@@ -320,7 +335,8 @@ try {
 
     $metadata = [ordered]@{
         timestamp = (Get-Date).ToString('o')
-        podmanVersion = (& podman --version)
+        engine = $Engine
+        engineVersion = (Invoke-ContainerEngine -Capture -EngineArgs @('--version'))
         hostLogicalCpus = [Environment]::ProcessorCount
         vmLogicalCpus = $vmCpuCount
         topologyAwareAllocation = $topologyAware
@@ -338,7 +354,7 @@ try {
     $metadata | ConvertTo-Json | Set-Content -Encoding utf8 $metadataPath
 
     Write-Host "Running benchmark for $Duration..."
-    & podman run --rm --network $NetworkName `
+    & $Engine run --rm --network $NetworkName `
         --cpuset-cpus $WrkCpus `
         --ulimit nofile=1048576:1048576 `
         --pids-limit -1 `
@@ -356,10 +372,10 @@ finally {
         try {
             $ErrorActionPreference = 'SilentlyContinue'
             if ($ServiceCreated) {
-                $null = & podman rm --force $ServiceName 2>&1
+                $null = & $Engine rm --force $ServiceName 2>&1
             }
             if ($NetworkCreated) {
-                $null = & podman network rm $NetworkName 2>&1
+                $null = & $Engine network rm $NetworkName 2>&1
             }
         }
         finally {

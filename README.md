@@ -1,8 +1,9 @@
 # Volga benchmark
 
 The benchmark runs Volga and `wrk` in separate Linux containers on a private
-Podman network. The containers receive non-overlapping CPU sets. When the VM
-exposes CPU topology, all SMT siblings of a physical core stay in the same set.
+Docker or Podman network. Docker is the default engine. The containers receive
+non-overlapping CPU sets. When the VM exposes CPU topology, all SMT siblings of
+a physical core stay in the same set.
 The Volga runtime image uses a standard release build in a shell-free
 distroless glibc image; the `wrk` image is based on Alpine. musl is intentionally
 avoided because its allocator materially changes this multi-threaded
@@ -10,10 +11,17 @@ benchmark's throughput.
 
 ## Run on Windows
 
-Start the Podman machine, then run from PowerShell 5.1 or later:
+Start Docker Desktop, then run from PowerShell 5.1 or later:
 
 ```powershell
 powershell -File ./bench.ps1
+```
+
+Use Podman instead:
+
+```powershell
+podman machine start
+powershell -File ./bench.ps1 -Engine podman
 ```
 
 Defaults: 256 connections, 30 seconds of measurement after a 10 second warmup,
@@ -29,7 +37,7 @@ powershell -File ./bench.ps1 -Connections 512 -Duration 60s -WarmupDuration 15s
 # Explicit affinity (both sets are required and must not overlap)
 powershell -File ./bench.ps1 -ServerCpus 0-7 -WrkCpus 8-11 -Threads 4
 
-# Reuse already-built images
+# Reuse images already built by the selected engine
 powershell -File ./bench.ps1 -NoBuild
 
 # Start the measured run immediately after the readiness check
@@ -40,11 +48,11 @@ The readiness check sends one HTTP request. `-SkipWarmup` omits the separate
 load-generating warmup run. When warmup is enabled, it uses the same `--latency`
 mode as the measured run so their displayed throughput is comparable.
 
-To let the Podman VM see every logical CPU available to Windows, opt in to a
-machine restart:
+To let a Podman VM see every logical CPU available to Windows, opt in to a
+machine restart. This option is not available for Docker Desktop:
 
 ```powershell
-powershell -File ./bench.ps1 -TuneMachine
+powershell -File ./bench.ps1 -Engine podman -TuneMachine
 ```
 
 `-TuneMachine` changes the named Podman machine globally and restarts it. Add
@@ -52,11 +60,12 @@ powershell -File ./bench.ps1 -TuneMachine
 minimal benchmark is CPU-bound and does not benefit from excessive memory.
 
 The service port is deliberately not published to Windows. Traffic remains on
-the Podman bridge, avoiding host port forwarding. CPU pinning prevents the two
-containers from being scheduled on the same logical CPUs, but Windows, the VM,
-and kernel/network work still contribute some noise. Close other CPU-heavy work
-and compare several runs rather than relying on one sample.
+the engine's private bridge, avoiding host port forwarding. CPU pinning prevents
+the two containers from being scheduled on the same logical CPUs, but Windows,
+the VM, and kernel/network work still contribute some noise. Close other
+CPU-heavy work and compare several runs rather than relying on one sample.
 
 Neither container has a CPU quota or memory limit. The script also removes the
-container PID limit and raises `nofile`; `-TuneMachine` controls the separate VM
-CPU ceiling when needed.
+container PID limit and raises `nofile`. Docker Desktop resources are configured
+in Docker Desktop; `-Engine podman -TuneMachine` controls the Podman VM CPU
+ceiling when needed.
