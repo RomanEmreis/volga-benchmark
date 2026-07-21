@@ -31,7 +31,14 @@ powershell -File ./bench.ps1 -ServerCpus 0-7 -WrkCpus 8-11 -Threads 4
 
 # Reuse already-built images
 powershell -File ./bench.ps1 -NoBuild
+
+# Start the measured run immediately after the readiness check
+powershell -File ./bench.ps1 -NoBuild -SkipWarmup -Threads 10 -Connections 512
 ```
+
+The readiness check sends one HTTP request. `-SkipWarmup` omits the separate
+load-generating warmup run. When warmup is enabled, it uses the same `--latency`
+mode as the measured run so their displayed throughput is comparable.
 
 To let the Podman VM see every logical CPU available to Windows, opt in to a
 machine restart:

@@ -12,6 +12,8 @@ param(
     [ValidatePattern('^\d+[smh]$')]
     [string]$WarmupDuration = '10s',
 
+    [switch]$SkipWarmup,
+
     [ValidateRange(20, 80)]
     [int]$ServerCpuPercent = 60,
 
@@ -169,8 +171,9 @@ function Wait-ForService {
         $previousErrorAction = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'SilentlyContinue'
-            $null = & podman run --rm --network $NetworkName $WrkImage `
-                -t1 -c1 -d1s --timeout 2s $Url 2>&1
+            $null = & podman run --rm --network $NetworkName `
+                --entrypoint /bin/busybox $WrkImage `
+                wget -q -T 1 -O /dev/null $Url 2>&1
             $probeExitCode = $LASTEXITCODE
         }
         finally {
@@ -296,15 +299,20 @@ try {
     Write-Host 'Waiting for Volga...'
     Wait-ForService -Url $url
 
-    Write-Host "Warming up for $WarmupDuration..."
-    Invoke-Podman -PodmanArgs @(
-        'run', '--rm', '--network', $NetworkName,
-        '--cpuset-cpus', $WrkCpus,
-        '--ulimit', 'nofile=1048576:1048576',
-        '--pids-limit', '-1',
-        $WrkImage, '-t', "$Threads", '-c', "$Connections",
-        '-d', $WarmupDuration, '--timeout', '2s', $url
-    )
+    if ($SkipWarmup) {
+        Write-Host 'Skipping warmup.'
+    }
+    else {
+        Write-Host "Warming up for $WarmupDuration..."
+        Invoke-Podman -PodmanArgs @(
+            'run', '--rm', '--network', $NetworkName,
+            '--cpuset-cpus', $WrkCpus,
+            '--ulimit', 'nofile=1048576:1048576',
+            '--pids-limit', '-1',
+            $WrkImage, '-t', "$Threads", '-c', "$Connections",
+            '-d', $WarmupDuration, '--timeout', '2s', '--latency', $url
+        )
+    }
 
     New-Item -ItemType Directory -Force -Path $RunDirectory | Out-Null
     $reportPath = Join-Path $RunDirectory 'wrk.txt'
@@ -320,7 +328,8 @@ try {
         wrkCpus = $WrkCpus
         wrkThreads = $Threads
         connections = $Connections
-        warmupDuration = $WarmupDuration
+        warmupSkipped = [bool]$SkipWarmup
+        warmupDuration = $(if ($SkipWarmup) { $null } else { $WarmupDuration })
         duration = $Duration
         url = $url
         serviceImage = $ServiceImage
