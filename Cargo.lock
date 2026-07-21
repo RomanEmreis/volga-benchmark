@@ -781,9 +781,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "volga"
-version = "0.9.5"
+version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "522e0013775553cda1600cc51561c5e661c10f506957480f9fea9c159fc63dd8"
+checksum = "7d4b5c91a85ce3ed86b849152056de9c5ffc9d010ef938cd673c51e7ae94f780"
 dependencies = [
  "async-stream",
  "bytes",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "volga-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "volga",
@@ -816,9 +816,9 @@ dependencies = [
 
 [[package]]
 name = "volga-oauth-client"
-version = "0.9.5"
+version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94ca7f56d2060d50e1460ac24a4de60039e2834897f702cb8c43337dce8a3b95"
+checksum = "44491f1b30a7a26e1817aa91bb093a7aa6366a3d7dc44270a450df3a41f96e4d"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -837,9 +837,9 @@ dependencies = [
 
 [[package]]
 name = "volga-oauth-core"
-version = "0.9.5"
+version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6445f8f6c6fa3c8f341b4937dfec743855892107b47077260e0c296ccddf8e09"
+checksum = "1d6b60b2d632db6d120ea10b7764255ae674e1424ac9f8d7211a40322dc1c121"
 dependencies = [
  "http",
  "serde",
