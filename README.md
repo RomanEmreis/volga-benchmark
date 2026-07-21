@@ -48,6 +48,31 @@ The readiness check sends one HTTP request. `-SkipWarmup` omits the separate
 load-generating warmup run. When warmup is enabled, it uses the same `--latency`
 mode as the measured run so their displayed throughput is comparable.
 
+## Run on macOS or Linux
+
+The same Bash script supports both platforms. Docker is the default engine:
+
+```bash
+bash ./bench.sh --threads 10 --connections 512
+```
+
+Use already-built Docker images and skip warmup:
+
+```bash
+bash ./bench.sh --no-build --skip-warmup --threads 10 --connections 512
+```
+
+Use Podman instead:
+
+```bash
+bash ./bench.sh --engine podman --threads 10 --connections 512
+```
+
+On macOS, start Docker Desktop or the Podman machine first. On native Linux,
+start the selected engine's service/socket. Run `bash ./bench.sh --help` for the
+complete option list. Docker and Podman keep separate image stores, so the first
+run with each engine must omit `--no-build`.
+
 To let a Podman VM see every logical CPU available to Windows, opt in to a
 machine restart. This option is not available for Docker Desktop:
 
