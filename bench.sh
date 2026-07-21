@@ -334,12 +334,12 @@ fi
 [ "$CONNECTIONS" -ge "$THREADS" ] || \
     die "Connections ($CONNECTIONS) must be greater than or equal to wrk threads ($THREADS)."
 
-latency_args=()
+wrk_mode_args=(--timeout 2s)
 LATENCY_ENABLED=true
 if [ "$NO_LATENCY" = true ]; then
     LATENCY_ENABLED=false
 else
-    latency_args+=(--latency)
+    wrk_mode_args+=(--latency)
 fi
 
 printf '%s CPUs:    %s\n' "$ENGINE" "$ENGINE_CPU_COUNT"
@@ -371,7 +371,7 @@ else
         --ulimit nofile=1048576:1048576 \
         --pids-limit -1 \
         "$WRK_IMAGE" -t "$THREADS" -c "$CONNECTIONS" \
-        -d "$WARMUP_DURATION" --timeout 2s "${latency_args[@]}" "$url"
+        -d "$WARMUP_DURATION" "${wrk_mode_args[@]}" "$url"
 fi
 
 mkdir -p "$RUN_DIRECTORY"
@@ -413,6 +413,6 @@ printf 'Running benchmark for %s...\n' "$DURATION"
     --ulimit nofile=1048576:1048576 \
     --pids-limit -1 \
     "$WRK_IMAGE" -t "$THREADS" -c "$CONNECTIONS" \
-    -d "$DURATION" --timeout 2s "${latency_args[@]}" "$url" 2>&1 | tee "$report_path"
+    -d "$DURATION" "${wrk_mode_args[@]}" "$url" 2>&1 | tee "$report_path"
 
 printf 'Results: %s\n' "$RUN_DIRECTORY"
